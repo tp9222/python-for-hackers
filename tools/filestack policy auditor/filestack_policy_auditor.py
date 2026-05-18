@@ -14,8 +14,8 @@ Usage:
 
   # From individual components
   python filestack_audit.py --key AXXXXXXXXXXXXXXXXXXXXX \
-                            --policy eyJleHBpcnkiOjE3Nz... \
-                            --signature 26f6727e45fd75...
+                            --policy eyJleHBp... \
+                            --signature 26f6727e4...
 
   # From a raw session API response JSON file
   python filestack_audit.py --session-file filestack_session.json
