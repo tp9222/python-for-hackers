@@ -1,0 +1,17 @@
+# Project Backup — Python dependencies
+# Install with:  pip install -r requirements.txt
+# Python 3.9+ (developed on 3.14, Windows 11).
+
+# --- Core ---
+Flask>=3.0            # local web UI / JSON API
+Pillow>=10.0         # image compression (JPEG/PNG re-encode, WebP convert)
+Send2Trash>=1.8      # deletes go to the Recycle Bin (falls back to a backup folder if missing)
+
+# --- Optional: Burp project cleaner (currently disabled in the UI) ---
+# The Burp GUI-automation feature is dormant. Install these only if you re-enable it.
+# pyautogui>=0.9.54
+# pywin32>=306 ; sys_platform == "win32"
+
+# --- External programs (NOT pip packages) ---
+# HandBrakeCLI  -> required for video shrinking.  winget install --id HandBrake.HandBrake.CLI -e
+# ffprobe       -> optional, flags already-HEVC videos in the scan.  winget install --id Gyan.FFmpeg -e
