@@ -13,8 +13,8 @@ Install:
 
 Example matching the supplied WCVS finding:
     py host_cache_check_wcvs.py ^
-      --url "https://www.example.com/page?cb=1" ^
-      --poison-host "www.example.com:31337" ^
+      --url "https://www.domain.ca/page?cb=1" ^
+      --poison-host "www.domain.ca:31337" ^
       --cookie "ASP.NET_SessionId=YOUR_AUTHORIZED_TEST_SESSION"
 
 If the endpoint does not require a session cookie, omit --cookie.
