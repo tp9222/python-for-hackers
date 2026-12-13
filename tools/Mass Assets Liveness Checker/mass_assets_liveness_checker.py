@@ -355,15 +355,90 @@ def _find_screenshot_tool():
     except ImportError: pass
     for name,cmd in [("gowitness","gowitness"),("cutycapt","cutycapt"),("wkhtmltoimage","wkhtmltoimage")]:
         if shutil.which(cmd): return {"name":name,"type":"cli","cmd":cmd}
-    for b in ["google-chrome","chromium-browser","chromium","chrome"]:
-        if shutil.which(b): return {"name":"chrome-headless","type":"cli","cmd":b}
-    for ep in [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-               r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"]:
-        if Path(ep).exists(): return {"name":"edge-headless","type":"cli","cmd":ep}
-    return None
+    exe = None
+    for b in ["google-chrome","chromium-browser","chromium","chrome","msedge"]:
+        if shutil.which(b): exe = shutil.which(b); break
+    if not exe:
+        for cp in [r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                   r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                   os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+                   r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                   r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"]:
+            if Path(cp).exists(): exe = cp; break
+    if not exe: return None
+    # Prefer driving the browser over DevTools: the plain --screenshot flag refuses
+    # 4xx/5xx responses with an empty body (net::ERR_HTTP_RESPONSE_CODE_FAILURE).
+    try:
+        from websockets.sync.client import connect  # noqa: F401
+        return {"name":"chrome-cdp","type":"cdp","cmd":exe}
+    except ImportError:
+        return {"name":"chrome-headless","type":"cli","cmd":exe}
 
-def _take_screenshot(tool, url, output_path, timeout=15):
+def _cdp_screenshot(exe, url, output_path, timeout=15, user_agent=None):
+    """Headless Chrome/Edge driven over the DevTools protocol. Captures whatever the
+    tab shows, including error pages for 403/404/5xx with empty bodies."""
+    import subprocess as _sp, tempfile, shutil as _sh, base64, urllib.request
+    from websockets.sync.client import connect
+    prof = tempfile.mkdtemp(prefix="lc_prof_")
+    proc = _sp.Popen([exe,"--headless=new","--disable-gpu","--no-sandbox","--no-first-run",
+                      "--no-default-browser-check","--hide-scrollbars","--mute-audio",
+                      "--ignore-certificate-errors",f"--user-data-dir={prof}",
+                      "--remote-debugging-port=0","--window-size=1280,900","about:blank"],
+                     stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+    ws = None
+    try:
+        port_file = Path(prof)/"DevToolsActivePort"; t0 = time.time()
+        while not (port_file.exists() and port_file.read_text().strip()):
+            if time.time()-t0 > 15 or proc.poll() is not None:
+                raise RuntimeError("browser did not start (no DevTools port)")
+            time.sleep(0.1)
+        port = int(port_file.read_text().splitlines()[0])
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=5) as r:
+            targets = json.load(r)
+        page = next(t for t in targets if t.get("type")=="page")
+        ws = connect(page["webSocketDebuggerUrl"], max_size=None, open_timeout=10)
+        msg_id = [0]; events = []
+        def call(method, params=None, wait=10):
+            msg_id[0] += 1; mid = msg_id[0]
+            ws.send(json.dumps({"id":mid,"method":method,"params":params or {}}))
+            end = time.time()+wait
+            while True:
+                m = json.loads(ws.recv(timeout=max(0.1, end-time.time())))
+                if m.get("id")==mid:
+                    if "error" in m: raise RuntimeError(f"{method}: {m['error'].get('message')}")
+                    return m.get("result",{})
+                events.append(m.get("method"))
+        call("Page.enable")
+        call("Emulation.setDeviceMetricsOverride",{"width":1280,"height":900,"deviceScaleFactor":1,"mobile":False})
+        if user_agent: call("Network.setUserAgentOverride",{"userAgent":user_agent})
+        nav = call("Page.navigate",{"url":url}, wait=timeout)
+        # Wait for load (or give up at the timeout and shoot whatever rendered).
+        end = time.time()+timeout
+        while "Page.loadEventFired" not in events and time.time() < end:
+            try:
+                m = json.loads(ws.recv(timeout=max(0.1, end-time.time())))
+                events.append(m.get("method"))
+            except TimeoutError: break
+        time.sleep(1.5)
+        shot = call("Page.captureScreenshot",{"format":"png"}, wait=timeout)
+        Path(output_path).write_bytes(base64.b64decode(shot["data"]))
+        return True
+    finally:
+        try:
+            if ws: ws.close()
+        except Exception: pass
+        proc.kill()
+        try: proc.wait(timeout=5)
+        except Exception: pass
+        _sh.rmtree(prof, ignore_errors=True)
+
+def _take_screenshot(tool, url, output_path, timeout=15, user_agent=None):
     import subprocess as _sp
+    # Absolute path is required: Chrome/Edge resolve a relative --screenshot path
+    # against their own install dir (Program Files) and fail with "Access is denied".
+    output_path = str(Path(output_path).resolve())
+    if tool["name"]=="chrome-cdp":
+        return _cdp_screenshot(tool["cmd"], url, output_path, timeout, user_agent)
     if tool["name"]=="playwright":
         try:
             from playwright.sync_api import sync_playwright
@@ -401,10 +476,27 @@ def _take_screenshot(tool, url, output_path, timeout=15):
                     url,output_path], capture_output=True, timeout=timeout+10)
         return r.returncode==0
     elif tool["name"] in ("chrome-headless","edge-headless"):
-        r=_sp.run([tool["cmd"],"--headless","--disable-gpu","--no-sandbox",
-                    "--ignore-certificate-errors",f"--screenshot={output_path}",
-                    "--window-size=1280,900",url], capture_output=True, timeout=timeout+10)
-        return r.returncode==0
+        import tempfile, shutil as _sh
+        # Own throwaway profile per capture: otherwise the call can hand off to an
+        # already-running browser, and parallel workers fight over one profile.
+        prof = tempfile.mkdtemp(prefix="lc_prof_")
+        try:
+            try:
+                r=_sp.run([tool["cmd"],"--headless=new","--disable-gpu","--no-sandbox",
+                            "--no-first-run","--no-default-browser-check","--hide-scrollbars",
+                            f"--user-data-dir={prof}","--ignore-certificate-errors",
+                            f"--screenshot={output_path}","--window-size=1280,900",url],
+                           capture_output=True, timeout=timeout+10)
+            except _sp.TimeoutExpired:
+                raise RuntimeError(f"browser timed out after {timeout+10}s")
+            # Exit code is 0 even when the write fails, so check the file itself.
+            if Path(output_path).exists() and Path(output_path).stat().st_size > 0:
+                return True
+            err = [l for l in r.stderr.decode(errors="replace").splitlines()
+                   if "screenshot" in l.lower() or "failed" in l.lower() or "net::" in l]
+            raise RuntimeError(err[-1].strip()[-200:] if err else f"no image written (rc={r.returncode})")
+        finally:
+            _sh.rmtree(prof, ignore_errors=True)
     return False
 
 def build_port_list(ports_input):
@@ -488,11 +580,14 @@ def run_scan(job_id, urls, workers=30, timeout=5, custom_ports=None, take_screen
                 try:
                     fn = re.sub(r'[^a-zA-Z0-9._\-]','_',t["url"])[:80]+".png"
                     op = screenshot_dir / fn
-                    ok = _take_screenshot(tool, t["url"], str(op), timeout=15)
+                    ua = get_request_headers(ua_profile).get("User-Agent") if ua_profile != "default" else None
+                    ok = _take_screenshot(tool, t["url"], str(op), timeout=15, user_agent=ua)
                     if ok and op.exists():
                         with ss_lock: screenshot_count += 1
                         emit("screenshot",{"host":t["host"],"url":t["url"],"filename":fn})
                         emit("log",{"msg":f"  📸 {t['url']}","level":"good"})
+                    else:
+                        emit("log",{"msg":f"  Screenshot failed {t['url']} (no image written)","level":"warn"})
                     return idx
                 except Exception as e:
                     emit("log",{"msg":f"  Screenshot error {t['url']}: {e}","level":"warn"})
@@ -512,6 +607,11 @@ def run_scan(job_id, urls, workers=30, timeout=5, custom_ports=None, take_screen
             emit("log",{"msg":"  pip install selenium (+ chromedriver)","level":"info"})
             emit("log",{"msg":"  sudo apt install cutycapt | wkhtmltopdf","level":"info"})
             emit("log",{"msg":"  go install github.com/sensepost/gowitness@latest","level":"info"})
+        if screenshot_count:
+            emit("log",{"msg":f"📁 Screenshots saved to: {screenshot_dir.resolve()}","level":"good"})
+        else:
+            try: screenshot_dir.rmdir()  # don't leave an empty job folder behind
+            except OSError: pass
 
     elapsed = time.time() - start
     rows = []; live_count = 0; down_count = 0
@@ -672,7 +772,7 @@ h1{{color:#00e87b;font-size:20px;margin-bottom:16px}}
 border-top:1px solid #2a2a3a;display:flex;justify-content:space-between}}
 .card .lbl .st{{color:#00e87b;font-weight:600}}</style></head>
 <body><h1>📸 Screenshot Gallery</h1>
-<div class="info">{len(files)} screenshots | Job: {job_id[:8]}</div><div class="grid">"""
+<div class="info">{len(files)} screenshots | Job: {job_id[:8]} | Folder: {Path(sd).resolve()}</div><div class="grid">"""
     for f in files:
         name = f.stem.replace('_',' ')[:70]
         html += f'<div class="card"><a href="/api/screenshot/{job_id}/{f.name}" target="_blank">'
